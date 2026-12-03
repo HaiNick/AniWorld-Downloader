@@ -14,7 +14,7 @@ from aniworld.extractors.common import (
     extract_video_metadata,
     unpack_js,
 )
-from aniworld.extractors.provider import filemoon
+from aniworld.extractors.provider import doodstream, filemoon
 from aniworld.models import (
     AniworldEpisode,
     BurningSeriesEpisode,
@@ -245,6 +245,30 @@ def test_filemoon_tries_the_second_payload_after_a_failed_first_one():
     assert filemoon._decrypt_playback_data(playback) == payload
 
 
+def test_doodstream_requests_verify_tls_and_time_out(monkeypatch):
+    calls = []
+    embed = "$.get('/pass_md5/abc', function(){}); token=tok123"
+
+    def fake_get(url, **kwargs):
+        calls.append(kwargs)
+        text = embed if "/e/" in url else "https://cdn.example/video"
+        return SimpleNamespace(text=text, url=url, raise_for_status=lambda: None)
+
+    monkeypatch.setattr(doodstream.requests, "get", fake_get)
+
+    link = doodstream.get_direct_link_from_doodstream("https://dood.li/e/x")
+
+    assert link.startswith("https://cdn.example/video")
+    assert "token=tok123" in link
+    assert len(calls) == 2
+    for kwargs in calls:
+        assert kwargs["impersonate"] == "chrome"
+        assert kwargs.get("verify", True) is True
+        assert kwargs["timeout"]
+        assert kwargs["curl_options"][doodstream.CurlOpt.PROTOCOLS_STR] == "https"
+        assert kwargs["curl_options"][doodstream.CurlOpt.REDIR_PROTOCOLS_STR] == "https"
+
+
 @pytest.mark.parametrize(
     "radix,token,index",
     [(2, "10", 2), (10, "10", 10), (36, "z", 35), (62, "A", 36), (62, "Z", 61)],
@@ -274,6 +298,32 @@ def test_vidoza_and_megakino_raise_when_no_stream_is_found(monkeypatch):
         vidoza.get_direct_link_from_vidoza("https://videzz.net/embed-x.html")
     with pytest.raises(ValueError):
         megakino.get_direct_link_from_megakino("https://megakino.example/x")
+
+
+def test_voe_shift_letters_matches_the_hand_written_rot13():
+    import random
+
+    from aniworld.extractors.provider import voe
+
+    def old_shift_letters(input_str):
+        result = []
+        for c in input_str:
+            code = ord(c)
+            if 65 <= code <= 90:
+                code = (code - 65 + 13) % 26 + 65
+            elif 97 <= code <= 122:
+                code = (code - 97 + 13) % 26 + 97
+            result.append(chr(code))
+        return "".join(result)
+
+    rng = random.Random(0)
+    samples = ["", "".join(map(chr, range(0x3000)))]
+    samples += [
+        "".join(chr(rng.randrange(0x110000)) for _ in range(rng.randrange(64)))
+        for _ in range(500)
+    ]
+    for sample in samples:
+        assert voe.shift_letters(sample) == old_shift_letters(sample)
 
 
 @pytest.mark.parametrize(

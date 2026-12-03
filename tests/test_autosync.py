@@ -910,3 +910,13 @@ def test_the_page_has_the_synced_list(api):
     body = api.get("/autosync").get_data(as_text=True)
     assert 'id="syncedList"' in body
     assert "autosync.excluded_title" not in body
+
+
+def test_a_tick_during_a_manual_sync_waits_for_the_next_one(monkeypatch):
+    """The scheduler must not try to start a second run and log an error each tick."""
+    called = []
+    monkeypatch.setattr(autosync, "run_cycle", lambda *a, **k: called.append(1))
+    monkeypatch.setattr(autosync, "_due", lambda: True)
+    with autosync._run_lock:
+        autosync._tick()
+    assert called == []

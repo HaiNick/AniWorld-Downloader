@@ -1,6 +1,6 @@
 """Download queue and captcha endpoints."""
 
-from flask import Response, current_app, jsonify, request
+from flask import Response, jsonify, request
 
 from ...logger import get_logger
 from .. import db, worker
@@ -35,18 +35,10 @@ def register(bp):
     )
 
 
-def _current_username():
-    if not current_app.config.get("AUTH_ENABLED", False):
-        return None
-    from ..auth import current_username
-
-    return current_username()
-
-
 def start_download():
     data = request.get_json(silent=True) or {}
     episodes = data.get("episodes") or []
-    if not episodes:
+    if not episodes or not isinstance(episodes, list):
         return jsonify({"error": "episodes list is required"}), 400
 
     language = data.get("language", "German Dub")
@@ -62,13 +54,15 @@ def start_download():
     if provider == "MangaFire":
         episodes = _tag_mangafire(episodes, data.get("mangafire_format"))
 
+    from ..auth import current_username
+
     queue_id = db.add_to_queue(
         title=data.get("title", "Unknown"),
         series_url=data.get("series_url", ""),
         episodes=episodes,
         language=language,
         provider=provider,
-        username=_current_username(),
+        username=current_username(),
         custom_path_id=data.get("custom_path_id"),
     )
     worker.ensure_started()
@@ -131,6 +125,7 @@ def list_queue():
         return jsonify(
             {"error": "limit must be positive and offset cannot be negative"}
         ), 400
+    limit = min(limit, db.QUEUE_PAGE_MAX)
 
     items, total = db.get_queue_page(
         status=status,
@@ -224,9 +219,13 @@ def captcha_click(queue_id):
     x, y = data.get("x"), data.get("y")
     if x is None or y is None:
         return jsonify({"error": "x and y are required"}), 400
+    try:
+        x, y = int(x), int(y)
+    except (TypeError, ValueError):
+        return jsonify({"error": "x and y must be whole numbers"}), 400
 
     session = _captcha_session(queue_id)
     if not session:
         return jsonify({"error": "No active captcha session"}), 404
-    session.enqueue_click(int(x), int(y))
+    session.enqueue_click(x, y)
     return jsonify({"ok": True})

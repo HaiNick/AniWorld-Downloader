@@ -248,7 +248,9 @@ def test_autosync_dispatch_normalizes_series_urls(monkeypatch, sto_provider, dow
     lookup = Mock(return_value=sto_provider.provider)
     monkeypatch.setattr(autosync, "resolve_provider", lookup)
     monkeypatch.setattr(autosync, "files_on_disk", lambda *args: {})
-    monkeypatch.setattr(autosync, "wanted_episodes", lambda *args: ([EPISODE], 0))
+    monkeypatch.setattr(
+        autosync, "wanted_episodes", lambda *args, **kwargs: ([EPISODE], 0)
+    )
     row = {
         "id": None,
         "title": "Example",
