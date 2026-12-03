@@ -304,11 +304,13 @@ def _season_number(season):
         return None
 
 
-def wanted_episodes(series, have, start, language):
+def wanted_episodes(series, have, start, language, *, ambiguous_urls=None):
     """Episode URLs from the start point on that are out in the language and missing.
 
     Returns (wanted, not_out_yet). Seasons before the start are never opened,
     so a long series costs one request per season that is still relevant.
+    Episodes whose file on disk could be either of two episodes are left out
+    rather than guessed, and collected in ambiguous_urls when it is given.
     """
     wanted = []
     not_out_yet = 0
@@ -326,8 +328,13 @@ def wanted_episodes(series, have, start, language):
         # so match files through the shared numbering rules (and the source URL
         # recorded in the file) instead of guessing from one number.
         owned = None
+        ambiguous = set()
         if any(hasattr(episode, "season_episode_number") for episode in episodes):
-            owned = set(downloaded_episode_owners(episodes, have).values())
+            owned = set(
+                downloaded_episode_owners(
+                    episodes, have, strict=False, ambiguous_urls=ambiguous
+                ).values()
+            )
 
         for episode in episodes:
             index = _numbers(episode.url)
@@ -340,6 +347,10 @@ def wanted_episodes(series, have, start, language):
                 continue
             if owned is not None:
                 if episode.url in owned:
+                    continue
+                if episode.url in ambiguous:
+                    if ambiguous_urls is not None:
+                        ambiguous_urls.add(episode.url)
                     continue
             elif (season_number, number) in have:
                 continue
@@ -390,11 +401,18 @@ def sync_series(row, provider_name):
 
     have = files_on_disk(row, [title, row.get("title")])
     start = (int(row.get("start_season") or 0), int(row.get("start_episode") or 1))
-    wanted, not_out_yet = wanted_episodes(series, have, start, language)
+    ambiguous = set()
+    wanted, not_out_yet = wanted_episodes(
+        series, have, start, language, ambiguous_urls=ambiguous
+    )
+    if ambiguous:
+        report["reason"] = (
+            f"Skipped {len(ambiguous)} episode(s) with ambiguous filenames in this folder."
+        )
 
     if not wanted:
-        result = {**report, "status": "up-to-date"}
-        if not_out_yet:
+        result = {**report, "status": "skipped" if ambiguous else "up-to-date"}
+        if not_out_yet and not ambiguous:
             result["reason"] = (
                 f"{not_out_yet} more episode{'s are' if not_out_yet != 1 else ' is'} "
                 f"not out in {language} yet."
@@ -610,6 +628,9 @@ def _due():
 
 def _tick():
     """Run whatever is due: the global schedule, series with a preset, or both."""
+    # A manual sync holds the lock; whatever is due stays due for the next tick
+    if _run_lock.locked():
+        return
     rows = db.get_autosync_series()
     global_due = _due()
     picked = [

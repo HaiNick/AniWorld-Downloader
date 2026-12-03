@@ -3,6 +3,7 @@
 import os
 import queue
 import random
+import re
 import threading
 import time
 from contextlib import contextmanager
@@ -33,6 +34,7 @@ _PROVIDER_HOSTS = (
     "doodstream.com",
     "dood.to",
     "dood.watch",
+    "playmogo.com",
     "filemoon.sx",
     "filemoon.to",
     "vidmoly.to",
@@ -176,9 +178,11 @@ def _widgets(frame):
 def _is_captcha_page_dom(page) -> bool:
     """Wait for the challenge to disappear, even with existing clearance cookies."""
     try:
-        if page.evaluate("""() => /just a moment|attention required|checking your browser|verifizierung/i
+        # DDoS-Guard (VOE) runs its JS challenge from /.well-known/ddos-guard/.
+        if page.evaluate("""() => /just a moment|attention required|checking your browser|verifizierung|ddos-guard/i
             .test(document.title) || Boolean(document.querySelector(
-                '#challenge-running, #cf-challenge-running, #challenge-form'))"""):
+                '#challenge-running, #cf-challenge-running, #challenge-form, '
+                + 'script[src*="/.well-known/ddos-guard/"]'))"""):
             return True
         return any(_widgets(frame) for frame in page.frames)
     except Error:
@@ -476,7 +480,10 @@ class CaptchaSession:
                 break
             page.mouse.click(x, y)
         try:
-            screenshot = page.screenshot(type="jpeg", quality=65, timeout=3000)
+            # The queue sends clicks in image pixels, which must match page.mouse.
+            screenshot = page.screenshot(
+                type="jpeg", quality=65, scale="css", timeout=3000
+            )
             with self.lock:
                 self.screenshot = screenshot
         except Error as exc:
@@ -581,7 +588,7 @@ def _click_submit_button(page):
     return False
 
 
-def _solve(url, prepare=None, timeout=300, optional_widgets=()):
+def _solve(url, prepare=None, timeout=300, optional_widgets=(), html=False):
     timeout = _captcha_timeout(timeout)
     with (
         _solving(url) as session,
@@ -607,14 +614,26 @@ def _solve(url, prepare=None, timeout=300, optional_widgets=()):
         while time.monotonic() < deadline:
             if session:
                 session.update(page)
-            result = _provider_result(context, url, submitted, existing_frames)
+            # HTML comes from the main page, so another tab or frame cannot
+            # signal that this document is ready.
+            result = None
+            if not html:
+                result = _provider_result(context, url, submitted, existing_frames)
             if not result and not prepare and not _is_captcha_page_dom(page):
                 result = page.url
             if result:
+                content = None
+                if html:
+                    try:
+                        content = page.content()
+                    except Error:
+                        # The page is still navigating; read it on the next pass.
+                        page.wait_for_timeout(500)
+                        continue
                 _export_session_cookies(context)
                 if session:
                     session.result_url = result
-                return result
+                return content if html else result
             try:
                 retry = False
                 if prepare and challenge_submitted:
@@ -663,6 +682,75 @@ def _solve(url, prepare=None, timeout=300, optional_widgets=()):
 def solve_captcha(url: str):
     """Solve checkbox challenges, with a visible browser or queue interaction."""
     return _solve(url)
+
+
+def solve_captcha_page(url: str):
+    """Solve a challenge like solve_captcha and return the page HTML the browser got.
+
+    For hosts like VOE's DDoS-Guard, whose clearance a plain HTTP client cannot
+    reuse even with the browser's cookies and User-Agent.
+    """
+    return _solve(url, html=True)
+
+
+def is_player_bridge(html):
+    """Whether an episode's redirect must run in its own player page."""
+    return bool(re.search(r"""\btype\s*:\s*['"]frameBridge['"]""", html or ""))
+
+
+def _player_selection(page):
+    """Read which host and track the site's player iframe is loading."""
+    selection = page.evaluate(
+        """() => {
+            const player = document.querySelector('#player-iframe[src]');
+            if (!player) return null;
+            const button = [...document.querySelectorAll(
+                'button[data-play-url][data-provider-name][data-language-id]'
+            )]
+                .find(option => new URL(option.dataset.playUrl, document.baseURI).href === player.src);
+            return button ? [button.dataset.providerName.toLowerCase(), button.dataset.languageId] : null;
+        }"""
+    )
+    return tuple(selection) if selection else None
+
+
+def wait_for_player(url, provider, language, language_id):
+    """Wait for the requested host and track to open in the site's player."""
+    from ..models.common.common import DownloadCancelled, _force_cancel_requested
+
+    logger.info(
+        "Choose %s (%s) and complete verification in the browser", provider, language
+    )
+    with (
+        _solving(url) as session,
+        _browser(url, offscreen=session is not None) as (context, page),
+    ):
+        page.goto(url, wait_until="domcontentloaded", timeout=30000)
+        deadline = time.monotonic() + _captcha_timeout(120)
+        expected = (provider.lower(), language_id)
+        selected = previous_url = stale_url = None
+        while time.monotonic() < deadline:
+            if session and _force_cancel_requested():
+                raise DownloadCancelled("Download cancelled")
+            if session:
+                session.update(page)
+            try:
+                choice = _player_selection(page)
+            except Error:
+                # The document can change while the player is opening.
+                choice = None
+            if choice and choice != selected:
+                selected = choice
+                stale_url = previous_url
+            result = _provider_result(context, url, False, ())
+            if selected == expected and result and result != stale_url:
+                _export_session_cookies(context)
+                if session:
+                    session.result_url = result
+                return result
+            previous_url = result
+            page.wait_for_timeout(500)
+    raise TimeoutError(f"Player verification did not finish for {url}")
 
 
 def solve_sto_modal(episode_url, provider_name, language_label, redirect_url=None):

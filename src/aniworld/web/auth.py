@@ -7,6 +7,7 @@ import math
 import os
 import re
 import secrets
+import sqlite3
 import time
 from functools import wraps
 
@@ -161,6 +162,9 @@ def get_current_user():
 
 
 def current_username():
+    """The signed-in user's name, or None when auth is off or nobody is."""
+    if not current_app.config.get("AUTH_ENABLED", False):
+        return None
     user = get_current_user()
     return user["username"] if user else None
 
@@ -387,7 +391,7 @@ def admin_create_user():
 
     try:
         user_id = db.create_user(username, password, role)
-    except Exception:
+    except sqlite3.IntegrityError:
         return jsonify({"error": "That username is already taken"}), 409
     return jsonify({"id": user_id, "username": username, "role": role})
 

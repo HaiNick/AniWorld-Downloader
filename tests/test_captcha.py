@@ -65,6 +65,51 @@ def test_browser_prepares_chromium_and_display_before_launch(browser, monkeypatc
     handle.close.assert_called_once_with()
 
 
+def test_manual_player_waits_for_the_host_frame_without_clicking(browser):
+    handle, page = browser
+    page.evaluate.return_value = ["voe", "1"]
+
+    def navigate_frame(milliseconds):
+        page.frames = [SimpleNamespace(name="player-iframe", url=PLAYER)]
+
+    page.wait_for_timeout.side_effect = navigate_frame
+    assert captcha.wait_for_player(SOURCE, "VOE", "German Dub", "1") == PLAYER
+    page.goto.assert_called_once_with(
+        SOURCE, wait_until="domcontentloaded", timeout=30000
+    )
+    page.mouse.click.assert_not_called()
+    handle.close.assert_called_once_with()
+
+
+def test_manual_player_rejects_the_default_track_and_stale_frame(browser):
+    handle, page = browser
+    default = "https://voe.sx/e/default-dub"
+    page.frames = [SimpleNamespace(name="player-iframe", url=default)]
+    page.evaluate.side_effect = [["voe", "1"], ["voe", "2"], None]
+
+    def navigate_frame(milliseconds):
+        if page.wait_for_timeout.call_count == 2:
+            page.frames = [SimpleNamespace(name="player-iframe", url=PLAYER)]
+
+    page.wait_for_timeout.side_effect = navigate_frame
+    assert captcha.wait_for_player(SOURCE, "VOE", "English Dub", "2") == PLAYER
+    assert page.wait_for_timeout.call_count == 2
+    page.mouse.click.assert_not_called()
+    handle.close.assert_called_once_with()
+
+
+def test_force_cancel_closes_the_manual_player(browser, monkeypatch):
+    from aniworld.models.common import common
+
+    handle, _ = browser
+    monkeypatch.setattr(captcha._local, "queue_id", 9)
+    monkeypatch.setattr(common, "_force_cancel_requested", lambda: True)
+    with pytest.raises(common.DownloadCancelled):
+        captcha.wait_for_player(SOURCE, "VOE", "German Dub", "1")
+    assert 9 not in captcha._active_sessions
+    handle.close.assert_called_once_with()
+
+
 @pytest.mark.parametrize(
     "marker", ["cf-turnstile", "hcaptcha.com", "g-recaptcha", "altcha-widget"]
 )
@@ -478,6 +523,9 @@ def test_interactive_solve_delivers_clicks_and_always_cleans_up(
         )
         page.mouse.click.assert_called_once_with(120, 80)
         assert sessions[0].get_screenshot() == b"jpeg"
+        page.screenshot.assert_called_with(
+            type="jpeg", quality=65, scale="css", timeout=3000
+        )
     assert sessions[0].done
     assert sessions[0].result_url == (SOURCE if outcome == "solved" else None)
     assert captcha.get_captcha_status() is None
@@ -837,4 +885,48 @@ def test_generic_solver_submits_completed_widgets_before_returning(
     monkeypatch.setattr(captcha, "_click_submit_button", submit)
     assert captcha.solve_captcha(SOURCE) == PLAYER
     solver.ready_to_submit.assert_called_once_with(page)
+    handle.close.assert_called_once()
+
+
+def test_solve_captcha_page_returns_the_html_the_browser_loaded(browser, monkeypatch):
+    handle, page = browser
+    page.url = "https://voe.sx/e/example"
+    checks = iter([True, False, False])
+    monkeypatch.setattr(captcha, "_is_captcha_page_dom", lambda page: next(checks))
+    # The first read hits a navigation and is retried on the next pass.
+    page.content.side_effect = [Error("page is navigating"), "<html>player</html>"]
+
+    assert captcha.solve_captcha_page(page.url) == "<html>player</html>"
+    assert page.content.call_count == 2
+    handle.close.assert_called_once()
+
+
+@pytest.mark.parametrize("player_location", ["tab", "frame"])
+def test_solve_captcha_page_waits_for_the_main_document(
+    browser, monkeypatch, player_location
+):
+    handle, page = browser
+    page.url = "https://voe.sx/e/example"
+    player = Mock(url="https://vidmoly.net/e/example", frames=[], child_frames=[])
+    player.evaluate.return_value = []
+    if player_location == "tab":
+        handle.context.pages.append(player)
+    else:
+        page.frames = [player]
+    blocked = True
+    wait = page.wait_for_timeout.side_effect
+
+    def finish_verification(milliseconds):
+        nonlocal blocked
+        blocked = False
+        wait(milliseconds)
+
+    page.wait_for_timeout.side_effect = finish_verification
+    page.content.side_effect = lambda: (
+        "<title>DDoS-Guard</title>" if blocked else "<html>player</html>"
+    )
+    monkeypatch.setattr(captcha, "_is_captcha_page_dom", lambda _: blocked)
+
+    assert captcha.solve_captcha_page(page.url) == "<html>player</html>"
+    page.content.assert_called_once_with()
     handle.close.assert_called_once()

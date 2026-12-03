@@ -117,7 +117,7 @@ def test_voe_keeps_the_chromium_dependency_error(monkeypatch, redirect):
     )
     monkeypatch.setattr(voe, "_voe_get", fetch)
     monkeypatch.setattr(voe, "is_captcha_page", lambda html, status: status == 403)
-    monkeypatch.setattr(voe, "solve_captcha", browser)
+    monkeypatch.setattr(voe, "solve_captcha_page", browser)
 
     with pytest.raises(ChromiumDependencyError, match=r"libnspr4\.so"):
         voe.get_direct_link_from_voe(source)
@@ -154,7 +154,9 @@ def test_failed_modal_does_not_cache_serienstream_url(monkeypatch):
     )
     redirect = "https://serienstream.to/r?t=example"
     monkeypatch.setattr(sto.SerienstreamEpisode, "provider_link", lambda *a: redirect)
-    monkeypatch.setattr(sto, "sto_get", lambda *a: SimpleNamespace(url=redirect))
+    monkeypatch.setattr(
+        sto, "sto_get", lambda *a: SimpleNamespace(url=redirect, text="<html></html>")
+    )
     solve = Mock(return_value=None)
     monkeypatch.setattr(captcha, "solve_sto_modal", solve)
     for _ in range(2):

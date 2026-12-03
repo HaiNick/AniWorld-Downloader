@@ -17,18 +17,34 @@ from .common.search import (
 
 try:
     from .ascii import display_ascii_art
-    from .config import DEFAULT_USER_AGENT, GLOBAL_SESSION, logger
+    from .config import (
+        ANIWORLD_EPISODE_PATTERN,
+        ANIWORLD_SERIES_PATTERN,
+        DEFAULT_USER_AGENT,
+        GLOBAL_SESSION,
+        logger,
+        normalize_aniworld_url,
+    )
+    from .models.aniworld_to.markup import attributes, class_content, text
 except ImportError:
     from aniworld.ascii import display_ascii_art
-    from aniworld.config import DEFAULT_USER_AGENT, GLOBAL_SESSION, logger
+    from aniworld.config import (
+        ANIWORLD_EPISODE_PATTERN,
+        ANIWORLD_SERIES_PATTERN,
+        DEFAULT_USER_AGENT,
+        GLOBAL_SESSION,
+        logger,
+        normalize_aniworld_url,
+    )
+    from aniworld.models.aniworld_to.markup import attributes, class_content, text
 
-SEARCH_URL = "https://aniworld.to/ajax/search"
-RANDOM_URL = "https://aniworld.to/ajax/randomGeneratorSeries"
+SEARCH_URL = "https://aniworld.to/suche"
+RANDOM_URL = "https://aniworld.to/random"
 NEW_EPISODES_URL = "https://aniworld.to/neue-episoden"
 HOME_URL = "https://aniworld.to"
 MAX_PAGES = 15
 
-# A genre page lists 30 animes and pages are /genre/<slug>/<n>.
+# A genre page lists 30 animes.
 GENRE_PAGE_SIZE = 30
 
 _homepage_cache = None
@@ -38,38 +54,48 @@ _series_html_content = None
 
 def random_anime():
     """Fetch a random anime series from Aniworld and return its URL."""
-    data = {"productionStart": "all", "productionEnd": "all", "genres[]": "all"}
-
     try:
-        response = GLOBAL_SESSION.post(RANDOM_URL, data=data)
+        page = GLOBAL_SESSION.get(RANDOM_URL, timeout=15)
+        page.raise_for_status()
+        token = re.search(
+            r'<meta\b[^>]*name="csrf-token"[^>]*content="([^"]+)"', page.text
+        )
+        if not token:
+            logger.error("AniWorld random page has no form token")
+            return None
+        response = GLOBAL_SESSION.post(
+            f"{HOME_URL}/api/random/shows",
+            json={},
+            headers={"X-CSRF-TOKEN": token[1]},
+            timeout=15,
+        )
         response.raise_for_status()
-        result = response.json()
-
-        if not result:
-            logger.error("Random anime response is empty")
-            return None
-
-        # Pick a random anime from the list
-        series = random.choice(result)
-        link = series.get("link")
-        if link:
-            return f"https://aniworld.to/anime/stream/{link}"
-        else:
-            logger.error("No link found in selected random anime")
-            return None
-
+        urls = [
+            urljoin(HOME_URL, result.get("url") or "")
+            for result in response.json().get("results", [])
+        ]
+        urls = [
+            normalize_aniworld_url(url)
+            for url in urls
+            if ANIWORLD_SERIES_PATTERN.fullmatch(url)
+        ]
+        if urls:
+            return random.choice(urls)
+        logger.error("Random anime response is empty")
+        return None
     except Exception as e:
         logger.error(f"Failed to fetch random anime: {e}")
         return None
 
 
 def query(keyword):
-    """Send a search request to Aniworld with given keyword."""
-    response = GLOBAL_SESSION.post(SEARCH_URL, data={"keyword": keyword})
-    try:
-        return response.json()  # Returns a list of dicts
-    except ValueError:
-        return None
+    """Return AniWorld series search results using the existing link format."""
+    response = GLOBAL_SESSION.get(SEARCH_URL, params={"term": keyword}, timeout=15)
+    response.raise_for_status()
+    return [
+        {**item, "link": item["url"].removeprefix(HOME_URL)}
+        for item in _parse_aniworld_cards(response.text)
+    ]
 
 
 def _relevance_score(title: str, keyword: str) -> int:
@@ -95,6 +121,15 @@ def _relevance_score(title: str, keyword: str) -> int:
     return 4
 
 
+def _megakino_get(session, url, headers):
+    response = session.get(url, headers=headers, timeout=15)
+    response.raise_for_status()
+    if "location.replace" in response.text or "yg=token" in response.text:
+        response = session.get(url, headers=headers, timeout=15)
+        response.raise_for_status()
+    return response
+
+
 def _fetch_megakino_page(path):
     from .models.megakino.series import get_megakino_domain
 
@@ -102,12 +137,7 @@ def _fetch_megakino_page(path):
     headers = {"Accept-Encoding": "identity", "User-Agent": DEFAULT_USER_AGENT}
     with niquests.Session() as session:
         session.get(f"{base}/index.php?yg=token", headers=headers, timeout=15)
-        response = session.get(f"{base}{path}", headers=headers, timeout=15)
-        response.raise_for_status()
-        if "location.replace" in response.text or "yg=token" in response.text:
-            response = session.get(f"{base}{path}", headers=headers, timeout=15)
-            response.raise_for_status()
-        return response.text, base
+        return _megakino_get(session, f"{base}{path}", headers).text, base
 
 
 def fetch_megakino_genres():
@@ -121,19 +151,14 @@ def fetch_megakino_genres():
     )
     if not section:
         return []
-    results = []
-    seen = set()
-    for slug, label in re.findall(
-        r'<a\b[^>]*href=["\']/([^/"\'?#]+)/?["\'][^>]*>(.*?)</a>',
-        section.group(1),
-        re.IGNORECASE | re.DOTALL,
-    ):
-        slug = unquote(html_module.unescape(slug))
-        name = html_module.unescape(re.sub(r"<[^>]+>", "", label)).strip()
-        if name and slug not in seen:
-            seen.add(slug)
-            results.append({"name": name, "slug": slug})
-    return results
+    return _unique_genres(
+        re.findall(
+            r'<a\b[^>]*href=["\']/([^/"\'?#]+)/?["\'][^>]*>(.*?)</a>',
+            section.group(1),
+            re.IGNORECASE | re.DOTALL,
+        ),
+        named_only=True,
+    )
 
 
 def query_megakino(keyword="", *, genre=None, limit=None):
@@ -189,11 +214,7 @@ def query_megakino(keyword="", *, genre=None, limit=None):
             f"&result_from={result_from}&story={quote_plus(keyword)}"
         )
         try:
-            response = session.get(url, timeout=15, headers=headers)
-            response.raise_for_status()
-            if "location.replace" in response.text or "yg=token" in response.text:
-                response = session.get(url, timeout=15, headers=headers)
-                response.raise_for_status()
+            response = _megakino_get(session, url, headers)
         except Exception:
             break
 
@@ -397,85 +418,54 @@ def fetch_popular_movies():
     )
 
 
-def fetch_new_episodes():
-    """Fetch the latest episodes from aniworld.to/neue-episoden.
-
-    Returns a deduplicated list of episode dicts (grouped by URL, languages merged),
-    or None on error.
-    """
-    try:
-        response = GLOBAL_SESSION.get(NEW_EPISODES_URL)
-        response.raise_for_status()
-        html = response.text
-    except Exception as e:
-        logger.error(f"Failed to fetch new episodes: {e}")
-        return None
-
-    # Try to narrow scope to the newEpisodeList block
-    block_match = re.search(r'class="newEpisodeList">(.*)', html, re.DOTALL)
-    search_html = block_match.group(1) if block_match else html
-
-    seen = {}
-    ordered_urls = []
-
-    # Process each episode row individually to prevent matching flags from adjacent episodes
-    rows = re.finditer(
-        r'<div class="col-md-12">(.*?)</div>\s*</div>\s*</div>', search_html, re.DOTALL
-    )
-
-    for row_match in rows:
-        row_html = row_match.group(1)
-
-        # 1. Extract link, season, and episode
-        link_match = re.search(
-            r'<a\s+[^>]*?href="(?:https://aniworld\.to)?(/anime/stream/[^"]+/staffel-(\d+)/episode-(\d+))"[^>]*>',
-            row_html,
+def _parse_aniworld_feed(html):
+    flags = {
+        "Deutsch · Synchron": "german",
+        "Englisch · Synchron": "english",
+        "Deutsch · Untertitel": "japanese-german",
+        "Englisch · Untertitel": "japanese-english",
+    }
+    episodes = {}
+    for row in re.findall(r"<tr\b[^>]*>.*?</tr>", html, re.DOTALL):
+        link = re.search(
+            r'<a\b[^>]*href="(/anime/[^"]+/staffel-(\d+)/episode-(\d+))"[^>]*>(.*?)</a>',
+            row,
+            re.DOTALL,
         )
-        if not link_match:
+        if not link:
             continue
-
-        path, season_str, episode_str = link_match.groups()
-        url = f"https://aniworld.to{path}"
-        season = int(season_str)
-        episode = int(episode_str)
-
-        # 2. Extract title
-        title_match = re.search(r"<strong>(.*?)</strong>", row_html, re.DOTALL)
-        import html as html_module
-
-        title = (
-            " ".join(html_module.unescape(title_match.group(1)).split())
-            if title_match
-            else ""
-        )
-
-        # 3. Extract date
-        date_match = re.search(
-            r'<span[^>]*class="[^"]*elementFloatRight[^"]*"[^>]*>(.*?)</span>', row_html
-        )
-        date = date_match.group(1).strip() if date_match else ""
-
-        if url not in seen:
-            seen[url] = {
-                "title": title,
+        url = urljoin(HOME_URL, link[1])
+        if not ANIWORLD_EPISODE_PATTERN.fullmatch(url):
+            continue
+        url = normalize_aniworld_url(url)
+        date = re.search(r"<td\b[^>]*>(.*?)</td>", row, re.DOTALL)
+        entry = episodes.setdefault(
+            url,
+            {
+                "title": text(link[4]),
                 "url": url,
-                "season": season,
-                "episode": episode,
-                "date": date,
+                "season": int(link[2]),
+                "episode": int(link[3]),
+                "date": text(date[1]) if date else "",
                 "languages": [],
-            }
-            ordered_urls.append(url)
-
-        # 4. Extract all language flags in this specific row block
-        flags = re.finditer(
-            r'<img[^>]+(?:src|data-src)="[^"]*?/(\w[\w-]*)\.svg"[^>]*>', row_html
+            },
         )
-        for flag_match in flags:
-            lang = flag_match.group(1)
-            if lang and lang not in seen[url]["languages"]:
-                seen[url]["languages"].append(lang)
+        for label in re.findall(r'aria-label="([^"]+)"', row):
+            flag = flags.get(html_module.unescape(label))
+            if flag and flag not in entry["languages"]:
+                entry["languages"].append(flag)
+    return list(episodes.values())
 
-    return [seen[url] for url in ordered_urls]
+
+def fetch_new_episodes():
+    """Read the latest episode releases and merge language variants by URL."""
+    try:
+        response = GLOBAL_SESSION.get(NEW_EPISODES_URL, timeout=15)
+        response.raise_for_status()
+        return _parse_aniworld_feed(response.text)
+    except Exception as exc:
+        logger.error("Failed to fetch new episodes: %s", exc)
+        return None
 
 
 def _fetch_homepage():
@@ -494,136 +484,82 @@ def _fetch_homepage():
         return None
 
 
-def _parse_cover_items(section_html):
-    """Extract the anime cards out of a homepage section or a genre listing.
-
-    Both use the same cover markup, so the genre pages reuse this.
-    """
-    # Extract items — anchor on /anime/stream/ links with cover structure
-    item_pattern = re.compile(
-        r'<a\s+href="(/anime/stream/[^"]+)"[^>]*title="([^"]*)"[^>]*>'
-        r"(.*?)</a>",
-        re.DOTALL,
-    )
-
-    results = []
-    seen_urls = set()
-
-    for m in item_pattern.finditer(section_html):
-        path, link_title, inner = m.groups()
-        url = f"https://aniworld.to{path}"
-
-        if url in seen_urls:
+def _parse_aniworld_cards(html):
+    results = {}
+    for opening, body in re.findall(r"(<a\b[^>]*>)(.*?)</a>", html, re.DOTALL):
+        attrs = attributes(opening)
+        classes = set(attrs.get("class", "").split())
+        if not classes.intersection({"v2-poster", "show-card", "show-cover"}):
             continue
-        seen_urls.add(url)
-
-        # Title from <h3> (strip inner tags), unescaped so entities like
-        # &#039; do not end up on screen as-is
-        h3_match = re.search(r"<h3>(.*?)</h3>", inner, re.DOTALL)
-        raw_title = h3_match.group(1) if h3_match else link_title
-        title = html_module.unescape(re.sub(r"<[^>]+>", "", raw_title)).strip()
-
-        # Genre from <small>
-        small_match = re.search(r"<small>(.*?)</small>", inner, re.DOTALL)
-        genre = (
-            html_module.unescape(re.sub(r"<[^>]+>", "", small_match.group(1))).strip()
-            if small_match
-            else ""
+        url = urljoin(HOME_URL, attrs.get("href", ""))
+        if not ANIWORLD_SERIES_PATTERN.fullmatch(url):
+            continue
+        url = normalize_aniworld_url(url)
+        image = re.search(r"<img\b[^>]*>", body)
+        if not image:
+            continue
+        image_attrs = attributes(image[0])
+        title = image_attrs.get("alt", "").strip()
+        if not title:
+            label = re.search(r'<span\b[^>]*class="v2-poster__title"[^>]*>', body)
+            if label:
+                title = attributes(label[0]).get("title", "").strip()
+        if not title:
+            continue
+        poster = image_attrs.get("data-src") or image_attrs.get("src")
+        genre = text(
+            class_content(body, "span", "v2-poster__sub")
+            or class_content(body, "span", "show-genre")
         )
-
-        # Poster from data-src on img
-        img_match = re.search(r'data-src="([^"]+)"', inner)
-        poster_url = ""
-        if img_match:
-            poster_path = img_match.group(1)
-            poster_url = (
-                poster_path
-                if poster_path.startswith("http")
-                else f"https://aniworld.to{poster_path}"
-            )
-
-        results.append(
+        results.setdefault(
+            url,
             {
                 "title": title,
                 "url": url,
                 "genre": genre,
-                "poster_url": poster_url,
-            }
+                "poster_url": urljoin(HOME_URL, poster) if poster else "",
+            },
         )
+    return list(results.values())
 
-    return results
 
-
-def _extract_cover_list(html, heading):
-    """Extract a list of anime cover items from a homepage section.
-
-    Finds the section identified by the <h2> heading text, then extracts
-    coverListItem entries until the next section.
-    """
-    # Find the heading position
-    heading_pattern = re.compile(rf"<h2>\s*{re.escape(heading)}\s*</h2>", re.IGNORECASE)
-    heading_match = heading_pattern.search(html)
-    if not heading_match:
-        logger.warning(f"Homepage section '{heading}' not found")
-        return []
-
-    # Slice from heading to the next <h2> or end
-    start = heading_match.end()
-    next_h2 = re.search(r"<h2>", html[start:])
-    section_html = html[start : start + next_h2.start()] if next_h2 else html[start:]
-    return _parse_cover_items(section_html)
+def _extract_aniworld_shelf(html, section_id):
+    section = re.search(
+        rf'<section\b[^>]*aria-labelledby="{section_id}"[^>]*>(.*?)</section>',
+        html,
+        re.DOTALL,
+    )
+    return _parse_aniworld_cards(section[1]) if section else []
 
 
 def fetch_genres():
-    """Genre names and slugs, read off the genre list at the end of the homepage.
-
-    Returns the genre names and slugs currently present on the site.
-    """
-    html = _fetch_homepage()
-    genres = []
-
-    if html:
-        block = re.search(
-            r'<ul class="homeContentGenresList">(.*?)</ul>', html, re.DOTALL
+    """Read the genre links published on the homepage."""
+    html = _fetch_homepage() or ""
+    genre_list = class_content(html, "ul", "v2-genres")
+    return _unique_genres(
+        re.findall(
+            r'<a\b[^>]*href="/genre/([^"/]+)"[^>]*>(.*?)</a>',
+            genre_list,
+            re.DOTALL,
         )
-        if block:
-            links = re.findall(
-                r'<a[^>]*href="[^"]*/genre/([^"/]+)"[^>]*>(.*?)</a>',
-                block.group(1),
-                re.DOTALL,
-            )
-            for slug, label in links:
-                name = html_module.unescape(re.sub(r"<[^>]+>", "", label)).strip()
-                if name:
-                    genres.append({"name": name, "slug": slug})
-
-    if not genres:
-        logger.warning("Genre list missing from the homepage")
-    return genres
+    )
 
 
 def fetch_genre_animes(slug, page=1, *, limit=None):
-    """Fetch one page of a genre listing.
-
-    Returns {"results": [...], "has_more": bool}; request errors propagate.
-    """
+    """Read one genre page and indicate whether another page is available."""
     validate_limit(limit)
     if limit == 0:
         return {"results": [], "has_more": False}
     url = f"{HOME_URL}/genre/{quote(slug, safe='')}"
     if page > 1:
-        url = f"{url}/{page}"
-
-    response = GLOBAL_SESSION.get(url)
+        url = f"{url}?page={page}"
+    response = GLOBAL_SESSION.get(url, timeout=15)
     response.raise_for_status()
-
     html = response.text
-    # Everything before the list is navigation, cut it off so only cards match
-    start = html.find('class="seriesListContainer')
-    results = _parse_cover_items(html[start:] if start != -1 else html)
-    # The pager only links to the next page while there is one
-    has_more = f"/genre/{slug}/{page + 1}" in html
-    return {"results": limit_results(results, limit), "has_more": has_more}
+    return {
+        "results": limit_results(_parse_aniworld_cards(html), limit),
+        "has_more": bool(re.search(r'<a\b[^>]*\brel="next"', html)),
+    }
 
 
 def fetch_aniworld_genres():
@@ -667,7 +603,7 @@ def fetch_new_animes():
     html = _fetch_homepage()
     if html is None:
         return None
-    return _extract_cover_list(html, "Neue Animes")
+    return _extract_aniworld_shelf(html, "v2-new-title")
 
 
 def fetch_popular_animes():
@@ -678,7 +614,7 @@ def fetch_popular_animes():
     html = _fetch_homepage()
     if html is None:
         return None
-    return _extract_cover_list(html, "Derzeit beliebt")
+    return _extract_aniworld_shelf(html, "v2-trending-title")
 
 
 def _fetch_series_homepage():
@@ -966,18 +902,20 @@ class _StoSearchParser(HTMLParser):
             self.depth -= 1
 
 
-def _unique_genres(pairs):
+def _unique_genres(pairs, *, named_only=False):
     """Turn (slug, label) matches into unique {"name", "slug"} genre entries.
 
     Every site prints its genre menu as a list of links or options, only the
     markup around them differs, so the fetchers below share the cleanup.
+    With named_only, links without a label are skipped instead of falling
+    back to the slug.
     """
     results = []
     seen = set()
     for slug, label in pairs:
         slug = unquote(html_module.unescape(slug)).strip().rstrip("/")
         name = html_module.unescape(re.sub(r"<[^>]+>", "", label)).strip()
-        if slug and slug not in seen:
+        if slug and slug not in seen and (name or not named_only):
             seen.add(slug)
             results.append({"name": name or slug, "slug": slug})
     return results
@@ -1084,18 +1022,73 @@ def fetch_filmpalast_genres():
     )
     if not section:
         return []
+    return _unique_genres(
+        re.findall(
+            rf"<a\b[^>]*href=[\"'](?:https?://{FILMPALAST_HOST_PATTERN}/|/)?search/genre/([^\"'?#]+)[\"'][^>]*>(.*?)</a>",
+            section.group(1),
+            re.IGNORECASE | re.DOTALL,
+        ),
+        named_only=True,
+    )
+
+
+def _parse_filmpalast_cards(page, base):
+    """Parse the FilmPalast result cards of a search or browse page."""
     results = []
     seen = set()
-    for slug, label in re.findall(
-        rf"<a\b[^>]*href=[\"'](?:https?://{FILMPALAST_HOST_PATTERN}/|/)?search/genre/([^\"'?#]+)[\"'][^>]*>(.*?)</a>",
-        section.group(1),
-        re.IGNORECASE | re.DOTALL,
-    ):
-        slug = unquote(html_module.unescape(slug)).rstrip("/")
-        name = html_module.unescape(re.sub(r"<[^>]+>", "", label)).strip()
-        if slug and name and slug not in seen:
-            seen.add(slug)
-            results.append({"name": name, "slug": slug})
+    for block in page.split('<article class="liste')[1:]:
+        h2 = re.search(r"<h2[^>]*>(.*?)</h2>", block, re.DOTALL | re.IGNORECASE)
+        if not h2:
+            continue
+        href = re.search(r'href="([^"]+)"', h2.group(1), re.IGNORECASE)
+        if not href:
+            continue
+        movie_url = href.group(1).strip()
+        if movie_url.startswith("//"):
+            movie_url = "https:" + movie_url
+        elif movie_url.startswith("/"):
+            movie_url = base + movie_url
+
+        if not movie_url or movie_url in seen:
+            continue
+
+        title_m = re.search(r'title="([^"]+)"', h2.group(1), re.IGNORECASE)
+        title = html_module.unescape(title_m.group(1)).strip() if title_m else ""
+        if not title:
+            anchor = re.search(r"<a[^>]*>(.*?)</a>", h2.group(1), re.DOTALL)
+            if not anchor:
+                continue
+            title = html_module.unescape(
+                re.sub(r"<[^>]+>", "", anchor.group(1))
+            ).strip()
+        if not title:
+            continue
+        seen.add(movie_url)
+
+        poster = ""
+        pm = re.search(
+            r'<img\s+[^>]*src="([^"]+)"[^>]*class="[^"]*cover[^"]*"',
+            block,
+            re.IGNORECASE,
+        ) or re.search(
+            r'<img\s+[^>]*class="[^"]*cover[^"]*"[^>]*src="([^"]+)"',
+            block,
+            re.IGNORECASE,
+        )
+        if pm:
+            poster = pm.group(1).strip()
+            if poster.startswith("//"):
+                poster = "https:" + poster
+            elif poster.startswith("/"):
+                poster = base + poster
+
+        results.append(
+            {
+                "title": title,
+                "url": movie_url,
+                "poster_url": poster,
+            }
+        )
     return results
 
 
@@ -1127,58 +1120,7 @@ def query_filmpalast(keyword="", *, genre=None, limit=None):
             logger.debug(f"filmpalast search failed for {term!r}: {exc}")
             return []
 
-        results = []
-        seen = set()
-        for block in resp.text.split('<article class="liste')[1:]:
-            h2 = re.search(r"<h2[^>]*>(.*?)</h2>", block, re.DOTALL | re.IGNORECASE)
-            if not h2:
-                continue
-            href = re.search(r'href="([^"]+)"', h2.group(1), re.IGNORECASE)
-            if not href:
-                continue
-            movie_url = href.group(1).strip()
-            if movie_url.startswith("//"):
-                movie_url = "https:" + movie_url
-            elif movie_url.startswith("/"):
-                movie_url = base + movie_url
-
-            if movie_url in seen:
-                continue
-            seen.add(movie_url)
-
-            title_m = re.search(r'title="([^"]+)"', h2.group(1), re.IGNORECASE)
-            if title_m:
-                title = title_m.group(1).strip()
-            else:
-                anchor = re.search(r"<a[^>]*>(.*?)</a>", h2.group(1), re.DOTALL)
-                if not anchor:
-                    continue
-                title = re.sub(r"<[^>]+>", "", anchor.group(1)).strip()
-
-            poster = ""
-            pm = re.search(
-                r'<img\s+[^>]*src="([^"]+)"[^>]*class="[^"]*cover[^"]*"',
-                block,
-                re.IGNORECASE,
-            ) or re.search(
-                r'<img\s+[^>]*class="[^"]*cover[^"]*"[^>]*src="([^"]+)"',
-                block,
-                re.IGNORECASE,
-            )
-            if pm:
-                poster = pm.group(1).strip()
-                if poster.startswith("//"):
-                    poster = "https:" + poster
-                elif poster.startswith("/"):
-                    poster = base + poster
-
-            results.append(
-                {
-                    "title": html_module.unescape(title),
-                    "url": movie_url,
-                    "poster_url": poster,
-                }
-            )
+        results = _parse_filmpalast_cards(resp.text, base)
         return limit_results(results if genre else results[:30], limit)
 
     results = _run(genre or keyword)
@@ -1358,6 +1300,48 @@ def fetch_kinox_genres():
     )
 
 
+def _parse_kinox_cards(page, base):
+    """Parse the Kinox movie cards of a search, genre or browse page."""
+    results = []
+    seen = set()
+    for block in page.split('class="Opt leftOpt Headlne"')[1:]:
+        href = re.search(r'href="([^"]+)"', block, re.IGNORECASE)
+        title_m = re.search(r'title="([^"]+)"', block, re.IGNORECASE) or re.search(
+            r"<h1>(.*?)</h1>", block, re.DOTALL | re.IGNORECASE
+        )
+        if not (href and title_m):
+            continue
+        movie_url = href.group(1).strip()
+        if "/Stream/" not in movie_url:
+            continue
+        if movie_url.startswith("/"):
+            movie_url = base + movie_url
+        if movie_url in seen:
+            continue
+        seen.add(movie_url)
+
+        title = re.sub(r"<[^>]+>", "", title_m.group(1)).strip()
+        title = re.sub(r"\s*\(\d{4}\)\s*$", "", title).strip()
+
+        poster = ""
+        pm = re.search(
+            r'<div class="Thumb"><img[^>]*src="([^"]+)"', block, re.IGNORECASE
+        )
+        if pm:
+            poster = pm.group(1).strip()
+            if poster.startswith("/"):
+                poster = base + poster
+
+        results.append(
+            {
+                "title": html_module.unescape(title),
+                "url": movie_url,
+                "poster_url": poster,
+            }
+        )
+    return results
+
+
 def query_kinox(keyword="", *, genre=None, limit=None):
     """Search Kinox by keyword, or fetch a genre's Top 100 in site order."""
     validate_limit(limit)
@@ -1420,44 +1404,9 @@ def query_kinox(keyword="", *, genre=None, limit=None):
             if not isinstance(page, str):
                 raise RuntimeError("Kinox did not return a movie list.")
 
-    results = []
-    seen = set()
-    for block in page.split('class="Opt leftOpt Headlne"')[1:]:
-        href = re.search(r'href="([^"]+)"', block, re.IGNORECASE)
-        title_m = re.search(r'title="([^"]+)"', block, re.IGNORECASE) or re.search(
-            r"<h1>(.*?)</h1>", block, re.DOTALL | re.IGNORECASE
-        )
-        if not (href and title_m):
-            continue
-        movie_url = href.group(1).strip()
-        if "/Stream/" not in movie_url:
-            continue
-        if movie_url.startswith("/"):
-            movie_url = base + movie_url
-        if movie_url in seen:
-            continue
-        seen.add(movie_url)
-
-        title = re.sub(r"<[^>]+>", "", title_m.group(1)).strip()
-        title = re.sub(r"\s*\(\d{4}\)\s*$", "", title).strip()
-
-        poster = ""
-        pm = re.search(
-            r'<div class="Thumb"><img[^>]*src="([^"]+)"', block, re.IGNORECASE
-        )
-        if pm:
-            poster = pm.group(1).strip()
-            if poster.startswith("/"):
-                poster = base + poster
-
-        results.append(
-            {
-                "title": html_module.unescape(title),
-                "url": movie_url,
-                "poster_url": poster,
-            }
-        )
+    results = _parse_kinox_cards(page, base)
     if genre and not results:
+        seen = set()
         for cell in re.findall(
             r'<td\b[^>]*class=["\'][^"\']*\bTitle\b[^"\']*["\'][^>]*>(.*?)</td>',
             page,
@@ -1577,55 +1526,8 @@ def fetch_filmpalast_movies():
         logger.debug(f"filmpalast browse failed: {exc}")
         return None
 
-    results = []
-    seen = set()
-    for art in resp.text.split('<article class="liste')[1:]:
-        h2 = re.search(r"<h2[^>]*>(.*?)</h2>", art, re.DOTALL | re.IGNORECASE)
-        if not h2:
-            continue
-        href = re.search(r'href="([^"]+)"', h2.group(1), re.IGNORECASE)
-        if not href:
-            continue
-        url = href.group(1).strip()
-        if url.startswith("//"):
-            url = "https:" + url
-        elif url.startswith("/"):
-            url = base + url
-        if url in seen:
-            continue
-        seen.add(url)
-
-        title_m = re.search(r'title="([^"]+)"', h2.group(1), re.IGNORECASE)
-        if title_m:
-            title = title_m.group(1).strip()
-        else:
-            anchor = re.search(r"<a[^>]*>(.*?)</a>", h2.group(1), re.DOTALL)
-            title = re.sub(r"<[^>]+>", "", anchor.group(1)).strip() if anchor else ""
-        if not title:
-            continue
-
-        poster = ""
-        pm = re.search(
-            r'<img\s+[^>]*src="([^"]+)"[^>]*class="[^"]*cover[^"]*"', art, re.IGNORECASE
-        ) or re.search(
-            r'<img\s+[^>]*class="[^"]*cover[^"]*"[^>]*src="([^"]+)"', art, re.IGNORECASE
-        )
-        if pm:
-            poster = pm.group(1).strip()
-            if poster.startswith("//"):
-                poster = "https:" + poster
-            elif poster.startswith("/"):
-                poster = base + poster
-
-        results.append(
-            {
-                "title": html_module.unescape(title),
-                "url": url,
-                "poster_url": poster,
-                "genre": "",
-            }
-        )
-    return results[:30]
+    results = _parse_filmpalast_cards(resp.text, base)
+    return [{**result, "genre": ""} for result in results[:30]]
 
 
 def fetch_filmo_movies():
@@ -1654,45 +1556,8 @@ def fetch_kinox_movies():
         logger.debug(f"kinox browse failed: {exc}")
         return None
 
-    results = []
-    seen = set()
-    for block in resp.text.split('class="Opt leftOpt Headlne"')[1:]:
-        href = re.search(r'href="([^"]+)"', block, re.IGNORECASE)
-        title_m = re.search(r'title="([^"]+)"', block, re.IGNORECASE) or re.search(
-            r"<h1>(.*?)</h1>", block, re.DOTALL | re.IGNORECASE
-        )
-        if not (href and title_m):
-            continue
-        url = href.group(1).strip()
-        if "/Stream/" not in url:
-            continue
-        if url.startswith("/"):
-            url = base + url
-        if url in seen:
-            continue
-        seen.add(url)
-
-        title = re.sub(r"<[^>]+>", "", title_m.group(1)).strip()
-        title = re.sub(r"\s*\(\d{4}\)\s*$", "", title).strip()
-
-        poster = ""
-        pm = re.search(
-            r'<div class="Thumb"><img[^>]*src="([^"]+)"', block, re.IGNORECASE
-        )
-        if pm:
-            poster = pm.group(1).strip()
-            if poster.startswith("/"):
-                poster = base + poster
-
-        results.append(
-            {
-                "title": html_module.unescape(title),
-                "url": url,
-                "poster_url": poster,
-                "genre": "",
-            }
-        )
-    return results[:30]
+    results = _parse_kinox_cards(resp.text, base)
+    return [{**result, "genre": ""} for result in results][:30]
 
 
 def _bs_cover(session, base, slug):
